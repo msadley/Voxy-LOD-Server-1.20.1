@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "id": "lodserver1201",
+  "version": "${version}",
+  "name": "Voxy LOD Server",
+  "description": "LOD streaming companion for the mazenzai 1.20.1 Voxy backport.\nNeeds the mod installed server and client side to show effect.",
+  "authors": [],
+  "icon": "assets/lodserver1201/icon.png",
+  "license": "GPL-3.0-only",
+  "environment": "*",
+  "entrypoints": {
+    "client": [
+      "com.dripps.lodserver1201.client.LodClient1201"
+    ],
+    "main": [
+      "com.dripps.lodserver1201.LodServer1201"
+    ],
+    "modmenu": [
+      "com.dripps.lodserver1201.client.LodModMenuIntegration"
+    ]
+  },
+  "mixins": [
+    "lodserver1201.mixins.json"
+  ],
+  "depends": {
+    "fabricloader": ">=0.16.10",
+    "fabric-api": "*",
+    "minecraft": "1.20.1",
+    "voxy": "*"
+  },
+  "suggests": {
+    "modmenu": "*",
+    "cloth-config": "*"
+  }
+}

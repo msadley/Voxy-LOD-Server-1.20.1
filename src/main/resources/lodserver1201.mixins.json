@@ -1,0 +1,13 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "com.dripps.lodserver1201.mixin",
+  "compatibilityLevel": "JAVA_17",
+  "mixins": [
+    "WorldChunkMixin",
+    "voxy.MapperStateEntryMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

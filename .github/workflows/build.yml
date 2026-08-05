@@ -1,0 +1,37 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      # Voxy's jar can't be committed to this repo (all rights reserved, do not
+      # redistribute) - fetch it fresh from its own public release each build.
+      - name: Download Voxy dependency jar
+        run: |
+          mkdir -p libs
+          curl -sSL -o libs/voxy-0.2.13-alpha.jar https://github.com/mazenzai/voxy/releases/download/Voxy/voxy-0.2.13-alpha.jar
+
+      - name: Build
+        run: |
+          chmod +x gradlew
+          ./gradlew build --console=plain
+
+      - name: Upload built jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: voxylodserver
+          path: build/libs/voxylodserver-*.jar
