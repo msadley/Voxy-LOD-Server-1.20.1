@@ -5,7 +5,10 @@
   "name": "Voxy LOD Server",
   "description": "LOD streaming companion for the mazenzai 1.20.1 Voxy backport.\nNeeds the mod installed server and client side to show effect.",
   "authors": [],
-  "icon": "assets/lodserver1201/icon.png",
+  "icon": {
+    "128": "assets/lodserver1201/icon-128.png",
+    "256": "assets/lodserver1201/icon-256.png"
+  },
   "license": "GPL-3.0-only",
   "environment": "*",
   "entrypoints": {
