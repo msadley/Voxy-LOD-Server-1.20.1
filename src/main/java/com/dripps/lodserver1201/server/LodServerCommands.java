@@ -7,6 +7,7 @@ import com.dripps.lodserver1201.util.ModInfo;
 import com.dripps.lodserver1201.util.PacketStatsTracker;
 import com.dripps.lodserver1201.util.StatsTable;
 import com.dripps.lodserver1201.util.TextUtil;
+import com.mojang.authlib.GameProfile;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
@@ -19,6 +20,8 @@ import net.minecraft.text.Text;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
 import java.util.function.Supplier;
 
 public final class LodServerCommands {
@@ -90,6 +93,26 @@ public final class LodServerCommands {
                                         .executes(context -> executeImportStatus(context.getSource(), coordinatorSupplier)))
                                 .then(CommandManager.literal("cancel")
                                         .executes(context -> executeCancel(context.getSource(), coordinatorSupplier))))
+                        .then(CommandManager.literal("resync")
+                                .requires(Permissions.require("lodserver.resync", 0))
+                                .executes(context -> executeResyncSelfCurrent(context.getSource(), streamingServiceSupplier))
+                                .then(CommandManager.literal("all")
+                                        .executes(context -> executeResyncSelfAll(context.getSource(), streamingServiceSupplier)))
+                                .then(CommandManager.literal("player")
+                                        .requires(Permissions.require("lodserver.resync.others", 4))
+                                        .then(CommandManager.argument("player", StringArgumentType.word())
+                                                .suggests((context, builder) -> {
+                                                    List<String> names = new ArrayList<>();
+                                                    for (ServerPlayerEntity p : context.getSource().getServer().getPlayerManager().getPlayerList()) {
+                                                        names.add(p.getGameProfile().getName());
+                                                    }
+                                                    return net.minecraft.command.CommandSource.suggestMatching(names, builder);
+                                                })
+                                                .executes(context -> executeResyncPlayer(
+                                                        context.getSource(),
+                                                        streamingServiceSupplier,
+                                                        StringArgumentType.getString(context, "player")
+                                                )))))
         );
     }
 
@@ -103,7 +126,9 @@ public final class LodServerCommands {
                 TextUtil.helpEntry("debug [0-3]", "show/set debug level"),
                 TextUtil.helpEntry("reloadconfig", "reload config live"),
                 TextUtil.helpEntry("status [<player>]", "LOD sections sent"),
-                TextUtil.helpEntry("import", "pregen an existing world")
+                TextUtil.helpEntry("import", "pregen an existing world"),
+                TextUtil.helpEntry("resync [all]", "re-stream LODs for current/all dimensions"),
+                TextUtil.helpEntry("resync player <player>", "clear cached LOD sync state for a player")
         );
     }
 
@@ -200,7 +225,8 @@ public final class LodServerCommands {
                 TextUtil.plain("Sent to ").append(TextUtil.playerName(playerName)),
                 StatsTable.format(snap),
                 TextUtil.alignedLine("Connected", streamingService.isPlayerLodReady(target.getUuid())),
-                TextUtil.alignedLine("Client mod version", streamingService.getPlayerClientVersion(target.getUuid()))
+                TextUtil.alignedLine("Client mod version", streamingService.getPlayerClientVersion(target.getUuid())),
+                TextUtil.alignedLine("Cached LOD sections", streamingService.getPlayerCachedSectionCount(target.getUuid()))
         );
         source.sendFeedback(() -> CommandTitles.server(command, body), false);
         return 1;
@@ -257,6 +283,77 @@ public final class LodServerCommands {
             return 0;
         }
         return coordinator.cancel(source) ? 1 : 0;
+    }
+
+    private static int executeResyncSelfCurrent(ServerCommandSource source, Supplier<LodStreamingService> streamingServiceSupplier) {
+        var command = TextUtil.commandLiteral("resync");
+        LodStreamingService streamingService = streamingServiceSupplier.get();
+        if (streamingService == null) {
+            source.sendError(CommandTitles.server(command, STREAMING_NOT_READY));
+            return 0;
+        }
+        ServerPlayerEntity player = source.getPlayer();
+        if (player == null) {
+            source.sendError(CommandTitles.server(command, "use /lodserver resync player <name> from console"));
+            return 0;
+        }
+        int cleared = streamingService.resyncPlayerCurrentDimension(player);
+        String dim = player.getServerWorld().getRegistryKey().getValue().toString();
+        source.sendFeedback(() -> CommandTitles.server(command,
+                "cleared " + cleared + " cached LOD section(s) in " + dim + "; re-streaming will begin shortly"), false);
+        return 1;
+    }
+
+    private static int executeResyncSelfAll(ServerCommandSource source, Supplier<LodStreamingService> streamingServiceSupplier) {
+        var command = TextUtil.commandLiteral("resync all");
+        LodStreamingService streamingService = streamingServiceSupplier.get();
+        if (streamingService == null) {
+            source.sendError(CommandTitles.server(command, STREAMING_NOT_READY));
+            return 0;
+        }
+        ServerPlayerEntity player = source.getPlayer();
+        if (player == null) {
+            source.sendError(CommandTitles.server(command, "use /lodserver resync player <name> from console"));
+            return 0;
+        }
+        int cleared = streamingService.resyncPlayerAllDimensions(player.getUuid());
+        String msg = cleared < 0
+                ? "cleared persisted LOD sync state across all dimensions; re-streaming will begin shortly"
+                : "cleared " + cleared + " cached LOD section(s) across all dimensions; re-streaming will begin shortly";
+        source.sendFeedback(() -> CommandTitles.server(command, msg), false);
+        return 1;
+    }
+
+    private static int executeResyncPlayer(ServerCommandSource source, Supplier<LodStreamingService> streamingServiceSupplier, String playerName) {
+        var command = TextUtil.commandLiteral("resync player ").append(TextUtil.playerName(playerName));
+        LodStreamingService streamingService = streamingServiceSupplier.get();
+        if (streamingService == null) {
+            source.sendError(CommandTitles.server(command, STREAMING_NOT_READY));
+            return 0;
+        }
+        ServerPlayerEntity online = source.getServer().getPlayerManager().getPlayer(playerName);
+        UUID targetId;
+        String resolvedName;
+        if (online != null) {
+            targetId = online.getUuid();
+            resolvedName = online.getGameProfile().getName();
+        } else {
+            var userCache = source.getServer().getUserCache();
+            Optional<GameProfile> profile = userCache != null ? userCache.findByName(playerName) : Optional.empty();
+            if (profile.isEmpty()) {
+                var errBody = TextUtil.plain("player not found (online or usercache): ").append(TextUtil.playerName(playerName));
+                source.sendError(CommandTitles.server(command, errBody));
+                return 0;
+            }
+            targetId = profile.get().getId();
+            resolvedName = profile.get().getName();
+        }
+        int cleared = streamingService.resyncPlayerAllDimensions(targetId);
+        String msg = cleared < 0
+                ? "cleared persisted LOD sync state for " + resolvedName
+                : "cleared " + cleared + " cached LOD section(s) for " + resolvedName;
+        source.sendFeedback(() -> CommandTitles.server(command, msg), true);
+        return 1;
     }
 
     private static ServerWorld findLevel(ServerCommandSource source, String dimensionId) {

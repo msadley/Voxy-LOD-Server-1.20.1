@@ -17,6 +17,7 @@ import com.dripps.lodserver1201.util.PacketStatsTracker;
 import com.dripps.lodserver1201.util.RateLimitedCounter;
 import com.dripps.lodserver1201.util.TextUtil;
 import io.netty.buffer.Unpooled;
+import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ShortOpenHashMap;
 import me.cortex.voxy.common.world.WorldEngine;
 import me.cortex.voxy.common.world.WorldSection;
@@ -54,8 +55,14 @@ public class LodStreamingService {
     private static final int MAX_DIRTY_SECTIONS_PER_DRAIN = 64;
     // fabric's play packet cap is 1_048_576 bytes; stay well under that
     private static final int MAX_BULK_PACKET_BYTES = 900_000;
+    private static final long SYNC_STATE_SAVE_INTERVAL_TICKS = 6000L;
 
     private final ServerLodEngine engine;
+    private final LodSyncStateStore syncStateStore;
+    private final ConcurrentHashMap<Identifier, Integer> dimImportEpochs = new ConcurrentHashMap<>();
+    private final AtomicBoolean serverVersionsDirty = new AtomicBoolean(false);
+    private final ExecutorService syncSaveExecutor = createSyncSaveExecutor();
+    private long lastSyncStateSaveTick = 0L;
     private volatile int lodStreamRadius;
     private volatile int maxSectionsPerTick;
     private volatile int tickInterval;
@@ -152,7 +159,150 @@ public class LodStreamingService {
         this.tickInterval = config.tickInterval;
         this.pendingDirtyTimeoutTicks = Math.max(config.dirtyTrackingInterval * 2L, 40L);
         this.debugStatusIntervalTicks = Math.max(1, config.debugStatusIntervalSeconds) * 20L;
+        this.syncStateStore = new LodSyncStateStore(engine.getBasePath().resolve("sync-state"));
+        loadServerSyncState();
         this.engine.setDirtySectionListener(this::onWorldSectionDirty);
+    }
+
+    private void loadServerSyncState() {
+        LodSyncStateStore.ServerState loaded = syncStateStore.loadServerState();
+        int loadedEntries = 0;
+        for (var entry : loaded.dimImportEpochs().entrySet()) {
+            Identifier dim = entry.getKey();
+            dimOrdinals.getOrdinal(dim);
+            dimImportEpochs.put(dim, entry.getValue());
+        }
+        for (var entry : loaded.sectionVersions().entrySet()) {
+            Identifier dim = entry.getKey();
+            int dimOrd = dimOrdinals.getOrdinal(dim);
+            dimImportEpochs.putIfAbsent(dim, 0);
+            Long2IntOpenHashMap map = entry.getValue();
+            for (var kv : map.long2IntEntrySet()) {
+                long compositeKey = composeSectionKey(dimOrd, kv.getLongKey());
+                sectionVersions.put(compositeKey, kv.getIntValue());
+                loadedEntries++;
+            }
+        }
+        if (loadedEntries > 0 || !dimImportEpochs.isEmpty()) {
+            LodServer1201.LOGGER.info(
+                    "[Voxy LOD Server] Loaded {} persisted LOD section version(s) across {} dimension(s)",
+                    loadedEntries, dimImportEpochs.size());
+        }
+    }
+
+    private int bumpSectionVersion(long compositeKey) {
+        serverVersionsDirty.set(true);
+        return sectionVersions.compute(compositeKey, (ignored, currentVersion) -> {
+            if (currentVersion == null || currentVersion == Integer.MAX_VALUE) {
+                return 1;
+            }
+            return currentVersion + 1;
+        });
+    }
+
+    private LodSyncStateStore.ServerState snapshotServerState() {
+        Map<Identifier, Integer> epochs = new HashMap<>(dimImportEpochs);
+        Map<Identifier, Long2IntOpenHashMap> byDim = new HashMap<>();
+        for (var entry : sectionVersions.entrySet()) {
+            long compositeKey = entry.getKey();
+            int dimOrd = extractSectionDimOrdinal(compositeKey);
+            Identifier dim = dimOrdinals.getDimension(dimOrd);
+            if (dim == null) continue;
+            long sectionKey = extractSectionKey(compositeKey);
+            Long2IntOpenHashMap map = byDim.computeIfAbsent(dim, k -> {
+                Long2IntOpenHashMap m = new Long2IntOpenHashMap();
+                m.defaultReturnValue(0);
+                return m;
+            });
+            map.put(sectionKey, entry.getValue().intValue());
+        }
+        return new LodSyncStateStore.ServerState(epochs, byDim);
+    }
+
+    private void saveServerStateAsync() {
+        if (!serverVersionsDirty.compareAndSet(true, false)) {
+            return;
+        }
+        LodSyncStateStore.ServerState snapshot = snapshotServerState();
+        try {
+            syncSaveExecutor.execute(() -> syncStateStore.saveServerState(snapshot));
+        } catch (RejectedExecutionException e) {
+            serverVersionsDirty.set(true);
+        }
+    }
+
+    private void savePlayerStateAsync(UUID playerId, PlayerLodTracker tracker) {
+        if (tracker == null || !tracker.isStateDirty()) {
+            return;
+        }
+        Map<Identifier, LodSyncStateStore.PlayerDimensionState> snapshot = tracker.snapshotForSave();
+        try {
+            syncSaveExecutor.execute(() -> syncStateStore.savePlayerState(playerId, snapshot));
+        } catch (RejectedExecutionException ignored) {
+        }
+    }
+
+    private void saveDirtyStatesAsync() {
+        saveServerStateAsync();
+        for (var entry : trackers.entrySet()) {
+            savePlayerStateAsync(entry.getKey(), entry.getValue());
+        }
+    }
+
+    private void saveDirtyStatesSync() {
+        if (serverVersionsDirty.compareAndSet(true, false)) {
+            syncStateStore.saveServerState(snapshotServerState());
+        }
+        for (var entry : trackers.entrySet()) {
+            PlayerLodTracker tracker = entry.getValue();
+            if (tracker != null && tracker.isStateDirty()) {
+                syncStateStore.savePlayerState(entry.getKey(), tracker.snapshotForSave());
+            }
+        }
+    }
+
+    public int getPlayerCachedSectionCount(UUID playerId) {
+        PlayerLodTracker tracker = trackers.get(playerId);
+        return tracker == null ? 0 : tracker.getTrackedSectionCount();
+    }
+
+    public int resyncPlayerCurrentDimension(ServerPlayerEntity player) {
+        UUID playerId = player.getUuid();
+        Identifier dim = player.getServerWorld().getRegistryKey().getValue();
+        int currentEpoch = dimImportEpochs.getOrDefault(dim, 0);
+        PlayerLodTracker tracker = trackers.get(playerId);
+        if (tracker == null) {
+            return 0;
+        }
+        int cleared = tracker.resetDimension(dim, currentEpoch);
+        tracker.updatePosition(player);
+        PacketByteBuf buf = PacketByteBufs.create();
+        LODClearPayload.write(buf, LODClearPayload.clearDimension(dim));
+        ServerPlayNetworking.send(player, LodNetworking.LOD_CLEAR, buf);
+        savePlayerStateAsync(playerId, tracker);
+        return cleared;
+    }
+
+    public int resyncPlayerAllDimensions(UUID playerId) {
+        PlayerLodTracker tracker = trackers.get(playerId);
+        int cleared = 0;
+        if (tracker != null) {
+            cleared = tracker.resetAll();
+            if (server != null && tracker.isReady()) {
+                ServerPlayerEntity online = server.getPlayerManager().getPlayer(playerId);
+                if (online != null) {
+                    Identifier dim = online.getServerWorld().getRegistryKey().getValue();
+                    PacketByteBuf buf = PacketByteBufs.create();
+                    LODClearPayload.write(buf, LODClearPayload.clearDimension(dim));
+                    ServerPlayNetworking.send(online, LodNetworking.LOD_CLEAR, buf);
+                }
+            }
+        }
+        boolean deletedFile = syncStateStore.deletePlayerState(playerId);
+        if (cleared == 0 && deletedFile) {
+            return -1;
+        }
+        return cleared;
     }
 
     public void setImportCoordinator(WorldImportCoordinator importCoordinator) {
@@ -227,12 +377,30 @@ public class LodStreamingService {
 
     public void register() {
         ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> {
-            var tracker = new PlayerLodTracker();
-            trackers.put(handler.getPlayer().getUuid(), tracker);
+            UUID playerId = handler.getPlayer().getUuid();
+            PlayerLodTracker tracker = trackers.computeIfAbsent(playerId, id -> {
+                PlayerLodTracker t = new PlayerLodTracker();
+                Map<Identifier, LodSyncStateStore.PlayerDimensionState> loaded = syncStateStore.loadPlayerState(id);
+                if (!loaded.isEmpty()) {
+                    t.loadPersistedState(loaded, dimImportEpochs);
+                    LodServer1201.LOGGER.info(
+                            "[Voxy LOD Server] Restored {} cached LOD section(s) for {}",
+                            t.getTrackedSectionCount(), handler.getPlayer().getGameProfile().getName());
+                }
+                return t;
+            });
+            tracker.resetForNewSession();
+            tracker.updatePosition(handler.getPlayer());
         });
 
         ServerPlayConnectionEvents.DISCONNECT.register((handler, server) -> {
-            trackers.remove(handler.getPlayer().getUuid());
+            UUID playerId = handler.getPlayer().getUuid();
+            PlayerLodTracker tracker = trackers.get(playerId);
+            if (tracker != null) {
+                tracker.setReady(false);
+                tracker.resetScanState();
+                savePlayerStateAsync(playerId, tracker);
+            }
         });
 
         ServerPlayNetworking.registerGlobalReceiver(LodNetworking.LOD_READY, (server, player, handler, buf, responseSender) -> {
@@ -272,7 +440,7 @@ public class LodStreamingService {
                 tracker.setPreferredMaxSections(payload.maxSectionsPerTick());
                 tracker.setClientVersion(payload.clientVersion());
                 if (!payload.enabled()) {
-                    tracker.reset();
+                    tracker.resetScanState();
                 }
             });
         });
@@ -319,6 +487,20 @@ public class LodStreamingService {
         } catch (InterruptedException ignored) {
             Thread.currentThread().interrupt();
         }
+        syncSaveExecutor.shutdown();
+        try {
+            if (!syncSaveExecutor.awaitTermination(5, TimeUnit.SECONDS)) {
+                syncSaveExecutor.shutdownNow();
+            }
+        } catch (InterruptedException ignored) {
+            syncSaveExecutor.shutdownNow();
+            Thread.currentThread().interrupt();
+        }
+        try {
+            saveDirtyStatesSync();
+        } catch (Exception e) {
+            LodServer1201.LOGGER.warn("Error flushing LOD sync state on shutdown", e);
+        }
     }
 
     private record PlayerSnapshot(UUID uuid, int chunkX, int chunkZ,
@@ -333,6 +515,11 @@ public class LodStreamingService {
         expirePendingDirtySections();
         checkStreamWorkerHealth();
         maybeLogDebugStatus();
+
+        if (currentTick - lastSyncStateSaveTick >= SYNC_STATE_SAVE_INTERVAL_TICKS) {
+            lastSyncStateSaveTick = currentTick;
+            saveDirtyStatesAsync();
+        }
 
         if (++tickCounter < tickInterval) return;
         tickCounter = 0;
@@ -387,28 +574,34 @@ public class LodStreamingService {
         var tracker = trackers.get(player.getUuid());
         if (tracker == null || !tracker.isReady()) return;
 
-        tracker.reset();
+        tracker.resetScanState();
+        tracker.updatePosition(player);
         Identifier dim = newLevel.getRegistryKey().getValue();
         PacketByteBuf buf = PacketByteBufs.create();
         LODClearPayload.write(buf, LODClearPayload.clearDimension(dim));
         ServerPlayNetworking.send(player, LodNetworking.LOD_CLEAR, buf);
     }
 
-    // used after a bulk import finishes, so ready players re-scan the freshly imported dimension
+    // used after a bulk import finishes, so all players (online and offline) re-scan the freshly imported dimension
     public void clearDimensionForReadyPlayers(ServerWorld level) {
         Identifier dim = level.getRegistryKey().getValue();
+        int newEpoch = dimImportEpochs.merge(dim, 1, Integer::sum);
+        serverVersionsDirty.set(true);
         for (var entry : trackers.entrySet()) {
             PlayerLodTracker tracker = entry.getValue();
-            if (tracker == null || !tracker.isReady()) continue;
+            if (tracker == null) continue;
+
+            tracker.resetDimension(dim, newEpoch);
+            if (!tracker.isReady()) continue;
 
             ServerPlayerEntity player = server != null ? server.getPlayerManager().getPlayer(entry.getKey()) : null;
             if (player == null || player.getServerWorld() != level) continue;
 
-            tracker.reset();
             PacketByteBuf buf = PacketByteBufs.create();
             LODClearPayload.write(buf, LODClearPayload.clearDimension(dim));
             ServerPlayNetworking.send(player, LodNetworking.LOD_CLEAR, buf);
         }
+        saveServerStateAsync();
     }
 
     private void streamForSnapshot(MinecraftServer server, PlayerSnapshot snap, PlayerLodTracker tracker) {
@@ -441,6 +634,10 @@ public class LodStreamingService {
         }
 
         List<LODSectionPayload> batch = new ArrayList<>();
+        long[] batchKeys = new long[effectiveMaxSections];
+        int[] batchVersions = new int[effectiveMaxSections];
+        int batchKeyCount = 0;
+        int dimEpoch = dimImportEpochs.getOrDefault(snap.dimension, 0);
         int sent = 0;
 
         while (sent < effectiveMaxSections) {
@@ -450,7 +647,7 @@ public class LodStreamingService {
             }
 
             int version = getSectionVersion(dimOrd, key);
-            if (tracker.hasSent(key, version)) continue;
+            if (tracker.hasSent(snap.dimension, key, version)) continue;
             if (isSectionPendingDirty(dimOrd, key)) continue;
 
             WorldSection section = world.acquireIfExists(key);
@@ -460,9 +657,14 @@ public class LodStreamingService {
                 LODSectionPayload payload = serializeSection(section, snap.dimension, mapper, snap.biomeRegistry);
                 if (payload != null) {
                     batch.add(payload);
+                    if (batchKeyCount < batchKeys.length) {
+                        batchKeys[batchKeyCount] = key;
+                        batchVersions[batchKeyCount] = version;
+                        batchKeyCount++;
+                    }
                     sent++;
                 }
-                tracker.markSent(key, version);
+                tracker.markSent(snap.dimension, key, version, dimEpoch);
             } finally {
                 section.release();
             }
@@ -470,6 +672,8 @@ public class LodStreamingService {
 
         if (!batch.isEmpty()) {
             List<LODSectionPayload> toSend = List.copyOf(batch);
+            final long[] rollbackKeys = Arrays.copyOf(batchKeys, batchKeyCount);
+            final int[] rollbackVersions = Arrays.copyOf(batchVersions, batchKeyCount);
             Identifier dim = snap.dimension;
             UUID playerId = snap.uuid;
 
@@ -477,8 +681,12 @@ public class LodStreamingService {
 
             server.execute(() -> {
                 ServerPlayerEntity player = server.getPlayerManager().getPlayer(playerId);
-                if (player == null) return;
-                if (!player.getServerWorld().getRegistryKey().getValue().equals(dim)) return;
+                if (player == null || !player.getServerWorld().getRegistryKey().getValue().equals(dim)) {
+                    for (int i = 0; i < rollbackKeys.length; i++) {
+                        tracker.unmarkSentIfVersion(dim, rollbackKeys[i], rollbackVersions[i]);
+                    }
+                    return;
+                }
                 if (com.dripps.lodserver1201.LodServer1201.getConfig().debugLevel >= DebugLevel.VERBOSE.level) {
                     long throttleMillis = debugLogThrottleMillis();
                     long flushed = tracker.getDebugSentLogThrottle().addAndMaybeFlush(toSend.size(), throttleMillis);
@@ -631,12 +839,7 @@ public class LodStreamingService {
         Identifier dimension = dimOrdinals.getDimension(extractSectionDimOrdinal(compositeKey));
         long sectionKey = extractSectionKey(compositeKey);
 
-        int version = sectionVersions.compute(compositeKey, (ignored, currentVersion) -> {
-            if (currentVersion == null || currentVersion == Integer.MAX_VALUE) {
-                return 1;
-            }
-            return currentVersion + 1;
-        });
+        int version = bumpSectionVersion(compositeKey);
 
         ServerWorld level = findLevel(server, dimension);
         if (level == null) return;
@@ -690,9 +893,13 @@ public class LodStreamingService {
         PreSerializedLodPayload preSerialized = PreSerializedLodPayload.fromBulk(
                 new LODBulkPayload(dimension, List.of(payload)));
 
+        int dimEpoch = dimImportEpochs.getOrDefault(dimension, 0);
         for (var entry : trackers.entrySet()) {
             PlayerLodTracker tracker = entry.getValue();
             if (!tracker.isReady() || !tracker.isLodEnabled()) {
+                continue;
+            }
+            if (!dimension.equals(tracker.getLastDimension())) {
                 continue;
             }
 
@@ -705,27 +912,29 @@ public class LodStreamingService {
                 continue;
             }
 
-            tracker.markSent(sectionKey, version);
+            tracker.markSent(dimension, sectionKey, version, dimEpoch);
 
             UUID playerId = entry.getKey();
             server.execute(() -> {
                 ServerPlayerEntity player = server.getPlayerManager().getPlayer(playerId);
-                if (player != null && player.getServerWorld() == level) {
-                    if (com.dripps.lodserver1201.LodServer1201.getConfig().debugLevel >= DebugLevel.VERBOSE.level) {
-                        long throttleMillis = debugLogThrottleMillis();
-                        long flushed = tracker.getDebugSentLogThrottle().addAndMaybeFlush(1, throttleMillis);
-                        if (flushed >= 0) {
-                            com.dripps.lodserver1201.LodServer1201.LOGGER.info(
-                                    "[Voxy LOD Server] Debug {}: sent {} LOD section(s) to {} in the last {}s",
-                                    DebugLevel.VERBOSE.level, flushed, player.getGameProfile().getName(), throttleMillis / 1000L);
-                        }
-                    }
-                    PacketByteBuf buf = PacketByteBufs.create();
-                    PreSerializedLodPayload.write(buf, preSerialized);
-                    ServerPlayNetworking.send(player, LodNetworking.LOD_BULK, buf);
-                    globalSentStats.recordEvent(1);
-                    tracker.getSentStats().recordEvent(1);
+                if (player == null || player.getServerWorld() != level) {
+                    tracker.unmarkSentIfVersion(dimension, sectionKey, version);
+                    return;
                 }
+                if (com.dripps.lodserver1201.LodServer1201.getConfig().debugLevel >= DebugLevel.VERBOSE.level) {
+                    long throttleMillis = debugLogThrottleMillis();
+                    long flushed = tracker.getDebugSentLogThrottle().addAndMaybeFlush(1, throttleMillis);
+                    if (flushed >= 0) {
+                        com.dripps.lodserver1201.LodServer1201.LOGGER.info(
+                                "[Voxy LOD Server] Debug {}: sent {} LOD section(s) to {} in the last {}s",
+                                DebugLevel.VERBOSE.level, flushed, player.getGameProfile().getName(), throttleMillis / 1000L);
+                    }
+                }
+                PacketByteBuf buf = PacketByteBufs.create();
+                PreSerializedLodPayload.write(buf, preSerialized);
+                ServerPlayNetworking.send(player, LodNetworking.LOD_BULK, buf);
+                globalSentStats.recordEvent(1);
+                tracker.getSentStats().recordEvent(1);
             });
         }
     }
@@ -755,12 +964,7 @@ public class LodStreamingService {
 
             initialLoadSections.remove(entry.getKey());
 
-            sectionVersions.compute(entry.getKey(), (ignored, currentVersion) -> {
-                if (currentVersion == null || currentVersion == Integer.MAX_VALUE) {
-                    return 1;
-                }
-                return currentVersion + 1;
-            });
+            bumpSectionVersion(entry.getKey());
         }
     }
 
@@ -803,12 +1007,7 @@ public class LodStreamingService {
                 continue;
             }
 
-            sectionVersions.compute(compositeKey, (ignored, currentVersion) -> {
-                if (currentVersion == null || currentVersion == Integer.MAX_VALUE) {
-                    return 1;
-                }
-                return currentVersion + 1;
-            });
+            bumpSectionVersion(compositeKey);
         }
     }
 
@@ -853,6 +1052,14 @@ public class LodStreamingService {
     private static ExecutorService createStreamExecutor() {
         return Executors.newSingleThreadExecutor(r -> {
             Thread t = new Thread(r, "LodServer Streaming");
+            t.setDaemon(true);
+            return t;
+        });
+    }
+
+    private static ExecutorService createSyncSaveExecutor() {
+        return Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, "LodServer Sync Saver");
             t.setDaemon(true);
             return t;
         });

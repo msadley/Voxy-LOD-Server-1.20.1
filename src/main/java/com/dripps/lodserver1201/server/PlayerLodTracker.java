@@ -5,19 +5,27 @@ import com.dripps.lodserver1201.util.RateLimitedCounter;
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import me.cortex.voxy.common.world.WorldEngine;
 import net.minecraft.server.network.ServerPlayerEntity;
+import net.minecraft.util.Identifier;
+
+import java.util.HashMap;
+import java.util.Map;
 
 public class PlayerLodTracker {
     public static final long NO_SECTION_KEY = -1L;
 
-    // fresh per join (this tracker is recreated on every JOIN), so "total" here naturally
-    // means "since this player joined" for the per-player /lodserver status <player> command
-    private final PacketStatsTracker sentStats = new PacketStatsTracker();
+    // refreshed per session via resetForNewSession(), so "total" naturally means
+    // "since this player last joined" for /lodserver status <player>
+    private volatile PacketStatsTracker sentStats = new PacketStatsTracker();
 
     // throttles the "sent N LOD section(s) to <player>" debug log line (both the bulk-scan
     // and dirty-update paths feed into this same counter) to at most one summary line every 5s
     private final RateLimitedCounter debugSentLogThrottle = new RateLimitedCounter();
 
-    private final Long2IntOpenHashMap sentSectionVersions = new Long2IntOpenHashMap();
+    private final Map<Identifier, Long2IntOpenHashMap> sentByDimension = new HashMap<>();
+    private final Map<Identifier, Integer> dimEpochs = new HashMap<>();
+    private volatile Identifier lastDimension;
+    private volatile boolean stateDirty = false;
+
     private volatile boolean ready = false;
     private int lastChunkX;
     private int lastChunkZ;
@@ -43,7 +51,6 @@ public class PlayerLodTracker {
     private long nextFullRescanTick;
 
     public PlayerLodTracker() {
-        this.sentSectionVersions.defaultReturnValue(-1);
     }
 
     public boolean isReady() {
@@ -62,17 +69,123 @@ public class PlayerLodTracker {
         this.ready = ready;
     }
 
-    public synchronized boolean hasSent(long sectionKey, int version) {
-        return sentSectionVersions.get(sectionKey) == version;
+    public boolean isStateDirty() {
+        return stateDirty;
     }
 
-    public synchronized void markSent(long sectionKey, int version) {
-        sentSectionVersions.put(sectionKey, version);
+    public Identifier getLastDimension() {
+        return lastDimension;
     }
 
-    public synchronized void reset() {
-        sentSectionVersions.clear();
+    public synchronized boolean hasSent(Identifier dim, long sectionKey, int version) {
+        Long2IntOpenHashMap map = sentByDimension.get(dim);
+        return map != null && map.get(sectionKey) == version;
+    }
+
+    public synchronized void markSent(Identifier dim, long sectionKey, int version, int dimEpoch) {
+        Long2IntOpenHashMap map = sentByDimension.computeIfAbsent(dim, k -> newSectionMap());
+        Integer prevEpoch = dimEpochs.put(dim, dimEpoch);
+        int prevVersion = map.put(sectionKey, version);
+        if (prevVersion != version || prevEpoch == null || prevEpoch != dimEpoch) {
+            stateDirty = true;
+        }
+    }
+
+    public synchronized void unmarkSentIfVersion(Identifier dim, long sectionKey, int expectedVersion) {
+        Long2IntOpenHashMap map = sentByDimension.get(dim);
+        if (map == null) {
+            return;
+        }
+        if (map.get(sectionKey) == expectedVersion) {
+            map.remove(sectionKey);
+            stateDirty = true;
+        }
+    }
+
+    public synchronized void resetScanState() {
         resetScanStateLocked();
+    }
+
+    public synchronized void resetForNewSession() {
+        this.sentStats = new PacketStatsTracker();
+        this.ready = false;
+        resetScanStateLocked();
+    }
+
+    public synchronized int resetDimension(Identifier dim, int newEpoch) {
+        Long2IntOpenHashMap removed = sentByDimension.remove(dim);
+        int count = removed == null ? 0 : removed.size();
+        Integer prevEpoch = dimEpochs.put(dim, newEpoch);
+        resetScanStateLocked();
+        if (count > 0 || prevEpoch == null || prevEpoch != newEpoch) {
+            stateDirty = true;
+        }
+        return count;
+    }
+
+    public synchronized int resetAll() {
+        int total = getTrackedSectionCount();
+        boolean hadEpochs = !dimEpochs.isEmpty();
+        sentByDimension.clear();
+        dimEpochs.clear();
+        resetScanStateLocked();
+        if (total > 0 || hadEpochs) {
+            stateDirty = true;
+        }
+        return total;
+    }
+
+    public synchronized void loadPersistedState(
+            Map<Identifier, LodSyncStateStore.PlayerDimensionState> loaded,
+            Map<Identifier, Integer> currentDimEpochs
+    ) {
+        sentByDimension.clear();
+        dimEpochs.clear();
+        for (var entry : loaded.entrySet()) {
+            Identifier dim = entry.getKey();
+            LodSyncStateStore.PlayerDimensionState dimState = entry.getValue();
+            int currentEpoch = currentDimEpochs.getOrDefault(dim, 0);
+            if (dimState.importEpoch() != currentEpoch) {
+                continue;
+            }
+            Long2IntOpenHashMap copy = newSectionMap(dimState.sentVersions().size());
+            copy.putAll(dimState.sentVersions());
+            sentByDimension.put(dim, copy);
+            dimEpochs.put(dim, currentEpoch);
+        }
+        stateDirty = false;
+    }
+
+    public synchronized Map<Identifier, LodSyncStateStore.PlayerDimensionState> snapshotForSave() {
+        Map<Identifier, LodSyncStateStore.PlayerDimensionState> snapshot = new HashMap<>(sentByDimension.size());
+        for (var entry : sentByDimension.entrySet()) {
+            Identifier dim = entry.getKey();
+            Long2IntOpenHashMap copy = newSectionMap(entry.getValue().size());
+            copy.putAll(entry.getValue());
+            snapshot.put(dim, new LodSyncStateStore.PlayerDimensionState(dimEpochs.getOrDefault(dim, 0), copy));
+        }
+        stateDirty = false;
+        return snapshot;
+    }
+
+    public synchronized int getTrackedSectionCount() {
+        int total = 0;
+        for (Long2IntOpenHashMap map : sentByDimension.values()) {
+            total += map.size();
+        }
+        return total;
+    }
+
+    private static Long2IntOpenHashMap newSectionMap() {
+        Long2IntOpenHashMap map = new Long2IntOpenHashMap();
+        map.defaultReturnValue(-1);
+        return map;
+    }
+
+    private static Long2IntOpenHashMap newSectionMap(int expected) {
+        Long2IntOpenHashMap map = new Long2IntOpenHashMap(Math.max(16, expected));
+        map.defaultReturnValue(-1);
+        return map;
     }
 
     public int getLastChunkX() {
@@ -86,6 +199,7 @@ public class PlayerLodTracker {
     public void updatePosition(ServerPlayerEntity player) {
         this.lastChunkX = player.getBlockX() >> 4;
         this.lastChunkZ = player.getBlockZ() >> 4;
+        this.lastDimension = player.getServerWorld().getRegistryKey().getValue();
     }
 
     public synchronized boolean prepareScan(int centerSecX, int centerSecZ,
